@@ -83,7 +83,7 @@ pub fn static_config(config: ScopeConfig) -> watch::Receiver<DynamicConfig> {
 ///     }
 ///   },
 ///   "webhooks": {
-///     "on_pr_created": "http://localhost:8090/prs"
+///     "on-pr-created": "http://localhost:8090/prs"
 ///   }
 /// }
 /// ```

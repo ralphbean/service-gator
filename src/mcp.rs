@@ -343,6 +343,17 @@ impl ServiceGatorServer {
         }
     }
 
+    /// Fire the on_pr_created webhook with the given URL and title.
+    fn fire_pr_webhook(&self, pr_url: &str, pr_title: &str) {
+        let webhook_config = self.dynamic.borrow().webhooks.clone();
+        crate::webhook::fire_on_pr_created(
+            &webhook_config,
+            &self.webhook_client,
+            pr_url,
+            pr_title,
+        );
+    }
+
     /// Try to extract a PR/MR URL and title from a JSON response and fire the webhook.
     ///
     /// Used by the `gl` and `forgejo` handlers to detect PR/MR creation from
@@ -353,13 +364,7 @@ impl ServiceGatorServer {
             let url = json.get(url_field).and_then(|v| v.as_str());
             let title = json.get("title").and_then(|v| v.as_str());
             if let (Some(url), Some(title)) = (url, title) {
-                let webhook_config = self.dynamic.borrow().webhooks.clone();
-                crate::webhook::fire_on_pr_created(
-                    &webhook_config,
-                    &self.webhook_client,
-                    url,
-                    title,
-                );
+                self.fire_pr_webhook(url, title);
             }
         }
     }
@@ -1316,9 +1321,7 @@ impl ServiceGatorServer {
 
         // Fire webhook if a PR was created and we have a URL
         if let Some(ref url) = pr_url {
-            let webhook_config = self.dynamic.borrow().webhooks.clone();
-            let pr_title = title.unwrap_or("Untitled").to_string();
-            crate::webhook::fire_on_pr_created(&webhook_config, &self.webhook_client, url, &pr_title);
+            self.fire_pr_webhook(url, title.unwrap_or("Untitled"));
         }
 
         match pr_url {

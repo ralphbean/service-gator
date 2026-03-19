@@ -15,14 +15,15 @@ use serde::{Deserialize, Serialize};
 /// {
 ///   "scopes": { ... },
 ///   "webhooks": {
-///     "on_pr_created": "http://localhost:8090/prs"
+///     "on-pr-created": "http://localhost:8090/prs"
 ///   }
 /// }
 /// ```
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct WebhookConfig {
     /// URL to POST when a draft PR/MR is created (GitHub, GitLab, or Forgejo).
-    #[serde(default)]
+    #[serde(default, alias = "on_pr_created")]
+    #[serde(rename = "on-pr-created")]
     pub on_pr_created: Option<String>,
 }
 
@@ -95,6 +96,16 @@ mod tests {
 
     #[test]
     fn test_webhook_config_deserialize_with_url() {
+        let json = r#"{"on-pr-created": "http://localhost:8090/prs"}"#;
+        let config: WebhookConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            config.on_pr_created,
+            Some("http://localhost:8090/prs".to_string())
+        );
+    }
+
+    #[test]
+    fn test_webhook_config_deserialize_snake_case_alias() {
         let json = r#"{"on_pr_created": "http://localhost:8090/prs"}"#;
         let config: WebhookConfig = serde_json::from_str(json).unwrap();
         assert_eq!(
