@@ -298,22 +298,34 @@ fn get_scopes_from_parts(parts: &http::request::Parts) -> Result<ScopeConfig, Mc
 pub struct ServiceGatorServer {
     tool_router: ToolRouter<Self>,
     logging: LoggingState,
+    webhooks: watch::Receiver<crate::webhook::WebhookConfig>,
 }
 
 impl ServiceGatorServer {
     /// Create a new server with default (new) logging state.
     pub fn new() -> Self {
-        Self::with_logging(LoggingState::new())
+        let (_tx, rx) = watch::channel(crate::webhook::WebhookConfig::default());
+        Self::with_logging_and_webhooks(LoggingState::new(), rx)
     }
 
-    /// Create a new server with shared logging state.
+    /// Create a new server with shared logging state (no webhooks).
     ///
     /// This allows multiple server instances (one per session) to share
     /// the same logging state for aggregated read operation counting.
     pub fn with_logging(logging: LoggingState) -> Self {
+        let (_tx, rx) = watch::channel(crate::webhook::WebhookConfig::default());
+        Self::with_logging_and_webhooks(logging, rx)
+    }
+
+    /// Create a new server with shared logging state and webhook config.
+    pub fn with_logging_and_webhooks(
+        logging: LoggingState,
+        webhooks: watch::Receiver<crate::webhook::WebhookConfig>,
+    ) -> Self {
         Self {
             tool_router: Self::tool_router(),
             logging,
+            webhooks,
         }
     }
 }
@@ -1266,6 +1278,13 @@ impl ServiceGatorServer {
         let pr_url = serde_json::from_str::<serde_json::Value>(&pr_output)
             .ok()
             .and_then(|v| v.get("html_url").and_then(|u| u.as_str()).map(String::from));
+
+        // Fire webhook if a PR was created and we have a URL
+        if let Some(ref url) = pr_url {
+            let webhook_config = self.webhooks.borrow().clone();
+            let pr_title = title.unwrap_or("Untitled").to_string();
+            crate::webhook::fire_on_pr_created(&webhook_config, url, &pr_title);
+        }
 
         match pr_url {
             Some(url) => Ok(format!(
@@ -3047,6 +3066,8 @@ pub struct AppState {
     pub server_config: Arc<ServerConfig>,
     /// Scopes configuration receiver (updated by file watcher if enabled).
     pub scopes: watch::Receiver<ScopeConfig>,
+    /// Webhook configuration receiver (updated by file watcher if enabled).
+    pub webhooks: watch::Receiver<crate::webhook::WebhookConfig>,
 }
 
 /// Start the MCP server on the given address.
@@ -3059,8 +3080,8 @@ pub async fn start_server(bind_addr: &str, config: ScopeConfig) -> Result<()> {
 
 /// Start the MCP server with full configuration including auth.
 pub async fn start_server_with_config(bind_addr: &str, config: ServerConfig) -> Result<()> {
-    let scopes = crate::config_watcher::static_scopes(config.scopes.clone());
-    start_mcp_server(bind_addr, config, scopes).await
+    let (scopes, webhooks) = crate::config_watcher::static_scopes(config.scopes.clone());
+    start_mcp_server(bind_addr, config, scopes, webhooks).await
 }
 
 /// Start the MCP server with scopes configuration.
@@ -3071,6 +3092,7 @@ pub async fn start_mcp_server(
     bind_addr: &str,
     config: ServerConfig,
     scopes: watch::Receiver<ScopeConfig>,
+    webhooks: watch::Receiver<crate::webhook::WebhookConfig>,
 ) -> Result<()> {
     use rmcp::transport::streamable_http_server::{
         session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
@@ -3098,10 +3120,12 @@ pub async fn start_mcp_server(
         .spawn_background_logger(Duration::from_secs(5));
 
     let logging_for_factory = logging_state.clone();
+    let webhooks_for_factory = webhooks.clone();
     let mcp_service = StreamableHttpService::new(
         move || {
-            Ok(ServiceGatorServer::with_logging(
+            Ok(ServiceGatorServer::with_logging_and_webhooks(
                 logging_for_factory.clone(),
+                webhooks_for_factory.clone(),
             ))
         },
         LocalSessionManager::default().into(),
@@ -3115,6 +3139,7 @@ pub async fn start_mcp_server(
         token_authority,
         server_config: Arc::new(config),
         scopes,
+        webhooks,
     };
 
     // Build the MCP service route with auth middleware

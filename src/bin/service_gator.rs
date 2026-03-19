@@ -402,14 +402,14 @@ fn run_servers_mode(
 
     rt.block_on(async {
         // Set up scopes: file-watched if --scope-file provided, static otherwise
-        let scopes = match scope_file {
+        let (scopes, webhooks) = match scope_file {
             Some(path) => service_gator::config_watcher::watch_scopes(&path)
                 .await
                 .with_context(|| format!("loading scope file {}", path.display()))?,
             None => service_gator::config_watcher::static_scopes(config.scopes.clone()),
         };
 
-        run_servers(mode, mcp_addr, forge_servers, config, scopes).await
+        run_servers(mode, mcp_addr, forge_servers, config, scopes, webhooks).await
     })
     .context("server(s) failed")?;
 

@@ -16,10 +16,10 @@
 //! use service_gator::config_watcher::{watch_scopes, static_scopes};
 //!
 //! // Static scopes (no file watching)
-//! let rx = static_scopes(config);
+//! let (rx, webhook_rx) = static_scopes(config);
 //!
 //! // Dynamic scopes from a watched file
-//! let rx = watch_scopes("/path/to/scopes.json").await?;
+//! let (rx, webhook_rx) = watch_scopes("/path/to/scopes.json").await?;
 //!
 //! // Get current config (no async needed!)
 //! let config = rx.borrow().clone();
@@ -34,16 +34,20 @@ use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 use tokio::sync::watch;
 
 use crate::scope::ScopeConfig;
+use crate::webhook::WebhookConfig;
 
-/// Create a receiver for static scope configuration (no file watching).
+/// Create receivers for static scope configuration (no file watching).
 ///
-/// Returns a `watch::Receiver` that always contains the provided config.
+/// Returns `watch::Receiver`s that always contain the provided config.
 /// The config will never change since there's no file watcher.
-pub fn static_scopes(config: ScopeConfig) -> watch::Receiver<ScopeConfig> {
-    let (tx, rx) = watch::channel(config);
-    // Drop the sender - the receiver will always return the initial value
-    drop(tx);
-    rx
+pub fn static_scopes(
+    config: ScopeConfig,
+) -> (watch::Receiver<ScopeConfig>, watch::Receiver<WebhookConfig>) {
+    let (scope_tx, scope_rx) = watch::channel(config);
+    let (webhook_tx, webhook_rx) = watch::channel(WebhookConfig::default());
+    drop(scope_tx);
+    drop(webhook_tx);
+    (scope_rx, webhook_rx)
 }
 
 /// Watch a JSON file for scope configuration changes.
@@ -73,23 +77,26 @@ pub fn static_scopes(config: ScopeConfig) -> watch::Receiver<ScopeConfig> {
 /// # Errors
 ///
 /// Returns an error if the file cannot be read or parsed initially.
-pub async fn watch_scopes(path: impl AsRef<Path>) -> Result<watch::Receiver<ScopeConfig>> {
+pub async fn watch_scopes(
+    path: impl AsRef<Path>,
+) -> Result<(watch::Receiver<ScopeConfig>, watch::Receiver<WebhookConfig>)> {
     let path = path.as_ref().to_path_buf();
 
     // Read and parse the initial config
     let config = load_scope_file(&path)?;
     tracing::info!(path = %path.display(), "loaded scope configuration file");
 
-    let (tx, rx) = watch::channel(config);
+    let (scope_tx, scope_rx) = watch::channel(config.scopes);
+    let (webhook_tx, webhook_rx) = watch::channel(config.webhooks);
 
     // Spawn the file watcher task
     tokio::spawn(async move {
-        if let Err(e) = watch_config_file(path, tx).await {
+        if let Err(e) = watch_config_file(path, scope_tx, webhook_tx).await {
             tracing::error!(error = %e, "config file watcher exited with error");
         }
     });
 
-    Ok(rx)
+    Ok((scope_rx, webhook_rx))
 }
 
 /// Wrapper struct for JSON deserialization that matches the expected file format.
@@ -97,23 +104,29 @@ pub async fn watch_scopes(path: impl AsRef<Path>) -> Result<watch::Receiver<Scop
 struct ScopeFileWrapper {
     /// The scopes configuration (required)
     scopes: ScopeConfig,
+    /// Optional webhook configuration
+    #[serde(default)]
+    webhooks: WebhookConfig,
 }
 
 /// Load and parse a scope configuration file.
-fn load_scope_file(path: &Path) -> Result<ScopeConfig> {
+fn load_scope_file(path: &Path) -> Result<ScopeFileWrapper> {
     let content =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
 
     // Try parsing as the wrapper format first (with "scopes" key)
     if let Ok(wrapper) = serde_json::from_str::<ScopeFileWrapper>(&content) {
-        return Ok(wrapper.scopes);
+        return Ok(wrapper);
     }
 
     // Fall back to direct ScopeConfig format (for TOML compatibility or alternative JSON format)
     let config: ScopeConfig = serde_json::from_str(&content)
         .with_context(|| format!("parsing {} as JSON", path.display()))?;
 
-    Ok(config)
+    Ok(ScopeFileWrapper {
+        scopes: config,
+        webhooks: WebhookConfig::default(),
+    })
 }
 
 /// Watch a config file for changes and send updates via the channel.
@@ -121,7 +134,11 @@ fn load_scope_file(path: &Path) -> Result<ScopeConfig> {
 /// Uses Linux inotify to efficiently watch for file modifications.
 /// Watches the parent directory to handle Kubernetes ConfigMap-style
 /// atomic symlink replacements.
-async fn watch_config_file(path: PathBuf, tx: watch::Sender<ScopeConfig>) -> Result<()> {
+async fn watch_config_file(
+    path: PathBuf,
+    scope_tx: watch::Sender<ScopeConfig>,
+    webhook_tx: watch::Sender<WebhookConfig>,
+) -> Result<()> {
     // Create inotify instance
     let inotify_fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)
         .context("creating inotify instance")?;
@@ -206,7 +223,9 @@ async fn watch_config_file(path: PathBuf, tx: watch::Sender<ScopeConfig>) -> Res
             match load_scope_file(&path) {
                 Ok(new_config) => {
                     // Send returns error only if all receivers are dropped
-                    if tx.send(new_config).is_err() {
+                    let scope_ok = scope_tx.send(new_config.scopes).is_ok();
+                    let _ = webhook_tx.send(new_config.webhooks);
+                    if !scope_ok {
                         tracing::debug!("all scope receivers dropped, stopping watcher");
                         break;
                     }
@@ -371,8 +390,8 @@ mod tests {
         std::fs::write(&file_path, json).unwrap();
 
         let config = load_scope_file(&file_path).unwrap();
-        assert!(config.gh.repos.contains_key("owner/repo"));
-        let perm = config.gh.repos.get("owner/repo").unwrap();
+        assert!(config.scopes.gh.repos.contains_key("owner/repo"));
+        let perm = config.scopes.gh.repos.get("owner/repo").unwrap();
         assert!(perm.read);
         assert!(perm.push_new_branch);
         assert!(perm.create_draft);
@@ -398,8 +417,8 @@ mod tests {
         std::fs::write(&file_path, json).unwrap();
 
         let config = load_scope_file(&file_path).unwrap();
-        assert!(config.gh.repos.contains_key("owner/repo"));
-        let perm = config.gh.repos.get("owner/repo").unwrap();
+        assert!(config.scopes.gh.repos.contains_key("owner/repo"));
+        let perm = config.scopes.gh.repos.get("owner/repo").unwrap();
         assert!(perm.read);
         assert!(perm.push_new_branch);
     }
@@ -421,7 +440,7 @@ mod tests {
         std::fs::write(&file_path, json).unwrap();
 
         let config = load_scope_file(&file_path).unwrap();
-        assert!(config.gh.repos.contains_key("owner/repo"));
+        assert!(config.scopes.gh.repos.contains_key("owner/repo"));
     }
 
     #[test]
@@ -449,10 +468,11 @@ mod tests {
     #[test]
     fn test_static_scopes() {
         let config = ScopeConfig::default();
-        let rx = static_scopes(config);
+        let (scope_rx, webhook_rx) = static_scopes(config);
 
-        let snapshot = rx.borrow().clone();
+        let snapshot = scope_rx.borrow().clone();
         assert!(snapshot.gh.repos.is_empty());
+        assert_eq!(webhook_rx.borrow().on_pr_created, None);
     }
 
     #[tokio::test]
@@ -474,7 +494,7 @@ mod tests {
         let file_path = temp_dir.path().join("scopes.json");
         std::fs::write(&file_path, json).unwrap();
 
-        let rx = watch_scopes(&file_path).await.unwrap();
+        let (rx, _webhook_rx) = watch_scopes(&file_path).await.unwrap();
         let snapshot = rx.borrow().clone();
 
         assert!(snapshot.gh.repos.contains_key("test/repo"));
@@ -499,7 +519,7 @@ mod tests {
         let file_path = temp_dir.path().join("scopes.json");
         std::fs::write(&file_path, initial_json).unwrap();
 
-        let rx = watch_scopes(&file_path).await.unwrap();
+        let (rx, _webhook_rx) = watch_scopes(&file_path).await.unwrap();
 
         // Give the file watcher time to start
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
@@ -570,7 +590,7 @@ mod tests {
         let file_path = temp_dir.path().join("scopes.json");
         std::fs::write(&file_path, initial_json).unwrap();
 
-        let rx = watch_scopes(&file_path).await.unwrap();
+        let (rx, _webhook_rx) = watch_scopes(&file_path).await.unwrap();
 
         // Give the file watcher time to start
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;

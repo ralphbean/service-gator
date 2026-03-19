@@ -91,11 +91,12 @@ pub async fn run_servers(
     forge_servers: &ForgeServers,
     config: ServerConfig,
     scopes: watch::Receiver<ScopeConfig>,
+    webhooks: watch::Receiver<crate::webhook::WebhookConfig>,
 ) -> Result<()> {
     match mode {
         ServerMode::Mcp => {
             let addr = mcp_addr.unwrap_or("127.0.0.1:8080");
-            crate::mcp::start_mcp_server(addr, config, scopes).await
+            crate::mcp::start_mcp_server(addr, config, scopes, webhooks).await
         }
         ServerMode::Rest => run_forge_servers(forge_servers, config, scopes).await,
         ServerMode::Dual => {
@@ -104,7 +105,7 @@ pub async fn run_servers(
             let mcp_scopes = scopes.clone();
 
             tokio::try_join!(
-                crate::mcp::start_mcp_server(mcp_addr, mcp_config, mcp_scopes),
+                crate::mcp::start_mcp_server(mcp_addr, mcp_config, mcp_scopes, webhooks),
                 run_forge_servers(forge_servers, config, scopes),
             )?;
 

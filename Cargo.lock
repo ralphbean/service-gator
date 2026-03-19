@@ -2266,6 +2266,7 @@ dependencies = [
  "itertools",
  "jsonwebtoken",
  "kani-verifier",
+ "reqwest",
  "rmcp 0.14.0",
  "rustix",
  "serde",
