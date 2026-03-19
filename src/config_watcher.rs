@@ -13,16 +13,18 @@
 //! # Usage
 //!
 //! ```ignore
-//! use service_gator::config_watcher::{watch_scopes, static_scopes};
+//! use service_gator::config_watcher::{watch_config, static_config};
 //!
-//! // Static scopes (no file watching)
-//! let (rx, webhook_rx) = static_scopes(config);
+//! // Static config (no file watching)
+//! let rx = static_config(scopes);
 //!
-//! // Dynamic scopes from a watched file
-//! let (rx, webhook_rx) = watch_scopes("/path/to/scopes.json").await?;
+//! // Dynamic config from a watched file
+//! let rx = watch_config("/path/to/scopes.json").await?;
 //!
 //! // Get current config (no async needed!)
-//! let config = rx.borrow().clone();
+//! let config = rx.borrow();
+//! let scopes = &config.scopes;
+//! let webhooks = &config.webhooks;
 //! ```
 
 use std::mem::MaybeUninit;
@@ -36,21 +38,30 @@ use tokio::sync::watch;
 use crate::scope::ScopeConfig;
 use crate::webhook::WebhookConfig;
 
-/// Create receivers for static scope configuration (no file watching).
+/// Bundled dynamic configuration from the scope config file.
 ///
-/// Returns `watch::Receiver`s that always contain the provided config.
-/// The config will never change since there's no file watcher.
-pub fn static_scopes(
-    config: ScopeConfig,
-) -> (watch::Receiver<ScopeConfig>, watch::Receiver<WebhookConfig>) {
-    let (scope_tx, scope_rx) = watch::channel(config);
-    let (webhook_tx, webhook_rx) = watch::channel(WebhookConfig::default());
-    drop(scope_tx);
-    drop(webhook_tx);
-    (scope_rx, webhook_rx)
+/// Contains both scopes and webhooks, updated atomically via a single
+/// `watch::Receiver<DynamicConfig>`.
+#[derive(Debug, Clone)]
+pub struct DynamicConfig {
+    pub scopes: ScopeConfig,
+    pub webhooks: WebhookConfig,
 }
 
-/// Watch a JSON file for scope configuration changes.
+/// Create a receiver for static configuration (no file watching).
+///
+/// Returns a `watch::Receiver` that always contains the provided config.
+/// The config will never change since there's no file watcher.
+pub fn static_config(config: ScopeConfig) -> watch::Receiver<DynamicConfig> {
+    let (tx, rx) = watch::channel(DynamicConfig {
+        scopes: config,
+        webhooks: WebhookConfig::default(),
+    });
+    drop(tx);
+    rx
+}
+
+/// Watch a JSON file for configuration changes.
 ///
 /// Returns a `watch::Receiver` that always contains the current config.
 /// A background task watches the file with inotify and updates the config
@@ -70,6 +81,9 @@ pub fn static_scopes(
 ///         }
 ///       }
 ///     }
+///   },
+///   "webhooks": {
+///     "on_pr_created": "http://localhost:8090/prs"
 ///   }
 /// }
 /// ```
@@ -77,26 +91,28 @@ pub fn static_scopes(
 /// # Errors
 ///
 /// Returns an error if the file cannot be read or parsed initially.
-pub async fn watch_scopes(
+pub async fn watch_config(
     path: impl AsRef<Path>,
-) -> Result<(watch::Receiver<ScopeConfig>, watch::Receiver<WebhookConfig>)> {
+) -> Result<watch::Receiver<DynamicConfig>> {
     let path = path.as_ref().to_path_buf();
 
     // Read and parse the initial config
     let config = load_scope_file(&path)?;
     tracing::info!(path = %path.display(), "loaded scope configuration file");
 
-    let (scope_tx, scope_rx) = watch::channel(config.scopes);
-    let (webhook_tx, webhook_rx) = watch::channel(config.webhooks);
+    let (tx, rx) = watch::channel(DynamicConfig {
+        scopes: config.scopes,
+        webhooks: config.webhooks,
+    });
 
     // Spawn the file watcher task
     tokio::spawn(async move {
-        if let Err(e) = watch_config_file(path, scope_tx, webhook_tx).await {
+        if let Err(e) = watch_config_file(path, tx).await {
             tracing::error!(error = %e, "config file watcher exited with error");
         }
     });
 
-    Ok((scope_rx, webhook_rx))
+    Ok(rx)
 }
 
 /// Wrapper struct for JSON deserialization that matches the expected file format.
@@ -136,8 +152,7 @@ fn load_scope_file(path: &Path) -> Result<ScopeFileWrapper> {
 /// atomic symlink replacements.
 async fn watch_config_file(
     path: PathBuf,
-    scope_tx: watch::Sender<ScopeConfig>,
-    webhook_tx: watch::Sender<WebhookConfig>,
+    tx: watch::Sender<DynamicConfig>,
 ) -> Result<()> {
     // Create inotify instance
     let inotify_fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)
@@ -223,10 +238,11 @@ async fn watch_config_file(
             match load_scope_file(&path) {
                 Ok(new_config) => {
                     // Send returns error only if all receivers are dropped
-                    let scope_ok = scope_tx.send(new_config.scopes).is_ok();
-                    let _ = webhook_tx.send(new_config.webhooks);
-                    if !scope_ok {
-                        tracing::debug!("all scope receivers dropped, stopping watcher");
+                    if tx.send(DynamicConfig {
+                        scopes: new_config.scopes,
+                        webhooks: new_config.webhooks,
+                    }).is_err() {
+                        tracing::debug!("all config receivers dropped, stopping watcher");
                         break;
                     }
                     tracing::info!(path = %path.display(), "reloaded scope configuration");
@@ -466,17 +482,17 @@ mod tests {
     }
 
     #[test]
-    fn test_static_scopes() {
+    fn test_static_config() {
         let config = ScopeConfig::default();
-        let (scope_rx, webhook_rx) = static_scopes(config);
+        let rx = static_config(config);
 
-        let snapshot = scope_rx.borrow().clone();
-        assert!(snapshot.gh.repos.is_empty());
-        assert_eq!(webhook_rx.borrow().on_pr_created, None);
+        let snapshot = rx.borrow();
+        assert!(snapshot.scopes.gh.repos.is_empty());
+        assert_eq!(snapshot.webhooks.on_pr_created, None);
     }
 
     #[tokio::test]
-    async fn test_watch_scopes_initial_load() {
+    async fn test_watch_config_initial_load() {
         let json = r#"{
             "scopes": {
                 "gh": {
@@ -494,14 +510,14 @@ mod tests {
         let file_path = temp_dir.path().join("scopes.json");
         std::fs::write(&file_path, json).unwrap();
 
-        let (rx, _webhook_rx) = watch_scopes(&file_path).await.unwrap();
-        let snapshot = rx.borrow().clone();
+        let rx = watch_config(&file_path).await.unwrap();
+        let snapshot = rx.borrow();
 
-        assert!(snapshot.gh.repos.contains_key("test/repo"));
+        assert!(snapshot.scopes.gh.repos.contains_key("test/repo"));
     }
 
     #[tokio::test]
-    async fn test_watch_scopes_live_reload() {
+    async fn test_watch_config_live_reload() {
         // Create initial config
         let initial_json = r#"{
             "scopes": {
@@ -519,15 +535,15 @@ mod tests {
         let file_path = temp_dir.path().join("scopes.json");
         std::fs::write(&file_path, initial_json).unwrap();
 
-        let (rx, _webhook_rx) = watch_scopes(&file_path).await.unwrap();
+        let rx = watch_config(&file_path).await.unwrap();
 
         // Give the file watcher time to start
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
         // Verify initial state
         let snapshot = rx.borrow().clone();
-        assert!(snapshot.gh.repos.contains_key("initial/repo"));
-        assert!(!snapshot.gh.repos.contains_key("new/repo"));
+        assert!(snapshot.scopes.gh.repos.contains_key("initial/repo"));
+        assert!(!snapshot.scopes.gh.repos.contains_key("new/repo"));
 
         // Update the file atomically (simulates ConfigMap update)
         let updated_json = r#"{
@@ -554,7 +570,7 @@ mod tests {
         for _ in 0..20 {
             tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
             let snapshot = rx.borrow().clone();
-            if snapshot.gh.repos.contains_key("new/repo") {
+            if snapshot.scopes.gh.repos.contains_key("new/repo") {
                 reload_detected = true;
                 break;
             }
@@ -563,16 +579,16 @@ mod tests {
         assert!(reload_detected, "live reload should detect file changes");
 
         // Verify the reload content
-        let snapshot = rx.borrow().clone();
-        assert!(snapshot.gh.repos.contains_key("initial/repo"));
-        assert!(snapshot.gh.repos.contains_key("new/repo"));
-        let new_perm = snapshot.gh.repos.get("new/repo").unwrap();
+        let snapshot = rx.borrow();
+        assert!(snapshot.scopes.gh.repos.contains_key("initial/repo"));
+        assert!(snapshot.scopes.gh.repos.contains_key("new/repo"));
+        let new_perm = snapshot.scopes.gh.repos.get("new/repo").unwrap();
         assert!(new_perm.read);
         assert!(new_perm.push_new_branch);
     }
 
     #[tokio::test]
-    async fn test_watch_scopes_bad_json_keeps_old_config() {
+    async fn test_watch_config_bad_json_keeps_old_config() {
         // Create initial valid config
         let initial_json = r#"{
             "scopes": {
@@ -590,14 +606,14 @@ mod tests {
         let file_path = temp_dir.path().join("scopes.json");
         std::fs::write(&file_path, initial_json).unwrap();
 
-        let (rx, _webhook_rx) = watch_scopes(&file_path).await.unwrap();
+        let rx = watch_config(&file_path).await.unwrap();
 
         // Give the file watcher time to start
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
         // Verify initial state
         let snapshot = rx.borrow().clone();
-        assert!(snapshot.gh.repos.contains_key("good/repo"));
+        assert!(snapshot.scopes.gh.repos.contains_key("good/repo"));
 
         // Write invalid JSON atomically
         atomic_write(&file_path, "{ invalid json ");
@@ -608,7 +624,7 @@ mod tests {
         // Should still have the old valid config
         let snapshot = rx.borrow().clone();
         assert!(
-            snapshot.gh.repos.contains_key("good/repo"),
+            snapshot.scopes.gh.repos.contains_key("good/repo"),
             "old config should be preserved when new config is invalid"
         );
     }

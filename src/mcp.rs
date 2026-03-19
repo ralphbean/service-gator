@@ -54,6 +54,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     }
     a.ct_eq(b).into()
 }
+use crate::config_watcher::DynamicConfig;
 use crate::forgejo;
 use crate::forgejo_client::{self, ForgejoClient};
 use crate::git::{BranchDescription, CommitSha, PullRequestNumber, RepoName};
@@ -63,6 +64,7 @@ use crate::jira::{self, JiraSubcommand};
 use crate::jira_client::JiraClient;
 use crate::logging::LoggingState;
 use crate::scope::{GhOpType, OpType, ScopeConfig};
+use crate::webhook::WebhookConfig;
 
 /// Input schema for GitHub API tool.
 ///
@@ -298,14 +300,18 @@ fn get_scopes_from_parts(parts: &http::request::Parts) -> Result<ScopeConfig, Mc
 pub struct ServiceGatorServer {
     tool_router: ToolRouter<Self>,
     logging: LoggingState,
-    webhooks: watch::Receiver<crate::webhook::WebhookConfig>,
+    dynamic: watch::Receiver<DynamicConfig>,
+    webhook_client: reqwest::Client,
 }
 
 impl ServiceGatorServer {
     /// Create a new server with default (new) logging state.
     pub fn new() -> Self {
-        let (_tx, rx) = watch::channel(crate::webhook::WebhookConfig::default());
-        Self::with_logging_and_webhooks(LoggingState::new(), rx)
+        let (_tx, rx) = watch::channel(DynamicConfig {
+            scopes: ScopeConfig::default(),
+            webhooks: WebhookConfig::default(),
+        });
+        Self::with_logging_and_config(LoggingState::new(), rx)
     }
 
     /// Create a new server with shared logging state (no webhooks).
@@ -313,19 +319,48 @@ impl ServiceGatorServer {
     /// This allows multiple server instances (one per session) to share
     /// the same logging state for aggregated read operation counting.
     pub fn with_logging(logging: LoggingState) -> Self {
-        let (_tx, rx) = watch::channel(crate::webhook::WebhookConfig::default());
-        Self::with_logging_and_webhooks(logging, rx)
+        let (_tx, rx) = watch::channel(DynamicConfig {
+            scopes: ScopeConfig::default(),
+            webhooks: WebhookConfig::default(),
+        });
+        Self::with_logging_and_config(logging, rx)
     }
 
-    /// Create a new server with shared logging state and webhook config.
-    pub fn with_logging_and_webhooks(
+    /// Create a new server with shared logging state and dynamic config.
+    pub fn with_logging_and_config(
         logging: LoggingState,
-        webhooks: watch::Receiver<crate::webhook::WebhookConfig>,
+        dynamic: watch::Receiver<DynamicConfig>,
     ) -> Self {
+        let webhook_client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             tool_router: Self::tool_router(),
             logging,
-            webhooks,
+            dynamic,
+            webhook_client,
+        }
+    }
+
+    /// Try to extract a PR/MR URL and title from a JSON response and fire the webhook.
+    ///
+    /// Used by the `gl` and `forgejo` handlers to detect PR/MR creation from
+    /// generic API responses. `url_field` is the JSON key for the URL
+    /// (`web_url` for GitLab, `html_url` for GitHub/Forgejo).
+    fn maybe_fire_pr_webhook_from_json(&self, output: &str, url_field: &str) {
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(output) {
+            let url = json.get(url_field).and_then(|v| v.as_str());
+            let title = json.get("title").and_then(|v| v.as_str());
+            if let (Some(url), Some(title)) = (url, title) {
+                let webhook_config = self.dynamic.borrow().webhooks.clone();
+                crate::webhook::fire_on_pr_created(
+                    &webhook_config,
+                    &self.webhook_client,
+                    url,
+                    title,
+                );
+            }
         }
     }
 }
@@ -1281,9 +1316,9 @@ impl ServiceGatorServer {
 
         // Fire webhook if a PR was created and we have a URL
         if let Some(ref url) = pr_url {
-            let webhook_config = self.webhooks.borrow().clone();
+            let webhook_config = self.dynamic.borrow().webhooks.clone();
             let pr_title = title.unwrap_or("Untitled").to_string();
-            crate::webhook::fire_on_pr_created(&webhook_config, url, &pr_title);
+            crate::webhook::fire_on_pr_created(&webhook_config, &self.webhook_client, url, &pr_title);
         }
 
         match pr_url {
@@ -2241,6 +2276,13 @@ impl ServiceGatorServer {
         // Execute
         match self.exec_command("glab", &final_args).await {
             Ok(output) => {
+                // Fire webhook if this was a merge request creation (POST to merge_requests)
+                if api.args.method.eq_ignore_ascii_case("POST")
+                    && api.args.endpoint.ends_with("merge_requests")
+                {
+                    self.maybe_fire_pr_webhook_from_json(&output, "web_url");
+                }
+
                 if output.is_empty() {
                     Ok(CallToolResult::success(vec![Content::text("(no output)")]))
                 } else {
@@ -2335,6 +2377,13 @@ impl ServiceGatorServer {
         // Execute the API request using the native client
         match forgejo_client::execute_api_path(&client, &api.args.endpoint).await {
             Ok(json_value) => {
+                // Fire webhook if this looks like a PR creation response
+                // (has html_url and title, endpoint ends with /pulls)
+                if api.args.endpoint.ends_with("/pulls") || api.args.endpoint.ends_with("/pulls/") {
+                    let output_str = json_value.to_string();
+                    self.maybe_fire_pr_webhook_from_json(&output_str, "html_url");
+                }
+
                 // Pretty-print the JSON response
                 let output = serde_json::to_string_pretty(&json_value)
                     .unwrap_or_else(|_| json_value.to_string());
@@ -3064,10 +3113,8 @@ pub struct AppState {
     pub token_authority: Option<Arc<TokenAuthority>>,
     /// Server authentication configuration (mode, rotation, etc.).
     pub server_config: Arc<ServerConfig>,
-    /// Scopes configuration receiver (updated by file watcher if enabled).
-    pub scopes: watch::Receiver<ScopeConfig>,
-    /// Webhook configuration receiver (updated by file watcher if enabled).
-    pub webhooks: watch::Receiver<crate::webhook::WebhookConfig>,
+    /// Dynamic configuration receiver (updated by file watcher if enabled).
+    pub dynamic: watch::Receiver<DynamicConfig>,
 }
 
 /// Start the MCP server on the given address.
@@ -3080,19 +3127,18 @@ pub async fn start_server(bind_addr: &str, config: ScopeConfig) -> Result<()> {
 
 /// Start the MCP server with full configuration including auth.
 pub async fn start_server_with_config(bind_addr: &str, config: ServerConfig) -> Result<()> {
-    let (scopes, webhooks) = crate::config_watcher::static_scopes(config.scopes.clone());
-    start_mcp_server(bind_addr, config, scopes, webhooks).await
+    let dynamic = crate::config_watcher::static_config(config.scopes.clone());
+    start_mcp_server(bind_addr, config, dynamic).await
 }
 
-/// Start the MCP server with scopes configuration.
+/// Start the MCP server with dynamic configuration.
 ///
-/// The `scopes` receiver provides access to scope configuration,
+/// The `dynamic` receiver provides access to scopes and webhooks,
 /// and may be updated by a file watcher for live reload.
 pub async fn start_mcp_server(
     bind_addr: &str,
     config: ServerConfig,
-    scopes: watch::Receiver<ScopeConfig>,
-    webhooks: watch::Receiver<crate::webhook::WebhookConfig>,
+    dynamic: watch::Receiver<DynamicConfig>,
 ) -> Result<()> {
     use rmcp::transport::streamable_http_server::{
         session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
@@ -3120,12 +3166,12 @@ pub async fn start_mcp_server(
         .spawn_background_logger(Duration::from_secs(5));
 
     let logging_for_factory = logging_state.clone();
-    let webhooks_for_factory = webhooks.clone();
+    let dynamic_for_factory = dynamic.clone();
     let mcp_service = StreamableHttpService::new(
         move || {
-            Ok(ServiceGatorServer::with_logging_and_webhooks(
+            Ok(ServiceGatorServer::with_logging_and_config(
                 logging_for_factory.clone(),
-                webhooks_for_factory.clone(),
+                dynamic_for_factory.clone(),
             ))
         },
         LocalSessionManager::default().into(),
@@ -3138,8 +3184,7 @@ pub async fn start_mcp_server(
     let app_state = AppState {
         token_authority,
         server_config: Arc::new(config),
-        scopes,
-        webhooks,
+        dynamic,
     };
 
     // Build the MCP service route with auth middleware
@@ -3374,7 +3419,7 @@ fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
 
 /// Get the current scopes snapshot.
 fn get_scopes_snapshot(state: &AppState) -> ScopeConfig {
-    state.scopes.borrow().clone()
+    state.dynamic.borrow().scopes.clone()
 }
 
 /// Middleware that validates JWT tokens and injects resolved scopes into request extensions.

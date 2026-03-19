@@ -1,7 +1,7 @@
 //! Webhook support for service-gator.
 //!
 //! Provides fire-and-forget HTTP POST notifications when certain events occur
-//! (e.g., a draft PR is created). Webhook URLs are configured via the scope
+//! (e.g., a draft PR/MR is created). Webhook URLs are configured via the scope
 //! config file and can be updated at runtime via inotify reload.
 //!
 //! Webhooks are best-effort: failures are logged but never propagated to the
@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 /// ```
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct WebhookConfig {
-    /// URL to POST when a draft PR is created.
+    /// URL to POST when a draft PR/MR is created (GitHub, GitLab, or Forgejo).
     #[serde(default)]
     pub on_pr_created: Option<String>,
 }
@@ -36,8 +36,14 @@ pub struct PrCreatedPayload {
 /// Fire the `on_pr_created` webhook (best-effort, fire-and-forget).
 ///
 /// Spawns a background task so the caller is never blocked. Logs on failure
-/// but does not return an error.
-pub fn fire_on_pr_created(config: &WebhookConfig, pr_url: &str, pr_title: &str) {
+/// but does not return an error. Reuses the provided `reqwest::Client` to
+/// avoid per-call connection pool allocation.
+pub fn fire_on_pr_created(
+    config: &WebhookConfig,
+    client: &reqwest::Client,
+    pr_url: &str,
+    pr_title: &str,
+) {
     let webhook_url = match &config.on_pr_created {
         Some(url) => url.clone(),
         None => return,
@@ -48,18 +54,8 @@ pub fn fire_on_pr_created(config: &WebhookConfig, pr_url: &str, pr_title: &str) 
         title: pr_title.to_string(),
     };
 
+    let client = client.clone();
     tokio::spawn(async move {
-        let client = match reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(5))
-            .build()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(webhook = %webhook_url, error = %e, "failed to build HTTP client for webhook");
-                return;
-            }
-        };
-
         match client.post(&webhook_url).json(&payload).send().await {
             Ok(resp) if resp.status().is_success() => {
                 tracing::info!(
@@ -110,7 +106,8 @@ mod tests {
     #[test]
     fn test_fire_on_pr_created_noop_when_no_url() {
         let config = WebhookConfig::default();
+        let client = reqwest::Client::new();
         // Should return immediately without spawning anything
-        fire_on_pr_created(&config, "https://github.com/org/repo/pull/1", "Test PR");
+        fire_on_pr_created(&config, &client, "https://github.com/org/repo/pull/1", "Test PR");
     }
 }
