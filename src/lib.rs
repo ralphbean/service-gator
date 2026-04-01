@@ -64,3 +64,4 @@ pub mod scope;
 pub mod secret;
 pub mod servers;
 pub mod services;
+pub mod webhook;

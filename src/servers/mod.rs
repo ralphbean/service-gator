@@ -12,7 +12,7 @@ use tokio::sync::watch;
 use tracing::info;
 
 use crate::auth::ServerConfig;
-use crate::scope::ScopeConfig;
+use crate::config_watcher::DynamicConfig;
 use crate::services::ServiceRegistry;
 
 pub mod mcp;
@@ -90,22 +90,22 @@ pub async fn run_servers(
     mcp_addr: Option<&str>,
     forge_servers: &ForgeServers,
     config: ServerConfig,
-    scopes: watch::Receiver<ScopeConfig>,
+    dynamic: watch::Receiver<DynamicConfig>,
 ) -> Result<()> {
     match mode {
         ServerMode::Mcp => {
             let addr = mcp_addr.unwrap_or("127.0.0.1:8080");
-            crate::mcp::start_mcp_server(addr, config, scopes).await
+            crate::mcp::start_mcp_server(addr, config, dynamic).await
         }
-        ServerMode::Rest => run_forge_servers(forge_servers, config, scopes).await,
+        ServerMode::Rest => run_forge_servers(forge_servers, config, dynamic).await,
         ServerMode::Dual => {
             let mcp_addr = mcp_addr.unwrap_or("127.0.0.1:8080");
             let mcp_config = config.clone();
-            let mcp_scopes = scopes.clone();
+            let mcp_dynamic = dynamic.clone();
 
             tokio::try_join!(
-                crate::mcp::start_mcp_server(mcp_addr, mcp_config, mcp_scopes),
-                run_forge_servers(forge_servers, config, scopes),
+                crate::mcp::start_mcp_server(mcp_addr, mcp_config, mcp_dynamic),
+                run_forge_servers(forge_servers, config, dynamic),
             )?;
 
             Ok(())
@@ -117,7 +117,7 @@ pub async fn run_servers(
 async fn run_forge_servers(
     servers: &ForgeServers,
     config: ServerConfig,
-    scopes: watch::Receiver<ScopeConfig>,
+    dynamic: watch::Receiver<DynamicConfig>,
 ) -> Result<()> {
     let registry = ServiceRegistry::new();
     let mut join_set = tokio::task::JoinSet::new();
@@ -127,10 +127,10 @@ async fn run_forge_servers(
         if let Some(addr) = addr_opt {
             let addr = addr.clone();
             let config = config.clone();
-            let scopes = scopes.clone();
+            let dynamic = dynamic.clone();
             info!("{} server will listen on {}", forge, addr);
             join_set.spawn(async move {
-                rest::start_forge_server(&addr, forge, service, config, scopes).await
+                rest::start_forge_server(&addr, forge, service, config, dynamic).await
             });
         }
     };

@@ -9,15 +9,15 @@ use axum::{
 use tokio::sync::watch;
 
 use crate::auth::ServerConfig;
+use crate::config_watcher::DynamicConfig;
 use crate::mcp::ResolvedScopes;
-use crate::scope::ScopeConfig;
 
 /// Simple authentication middleware state.
 #[derive(Clone)]
 pub struct RestAuthState {
     pub config: ServerConfig,
-    /// Dynamic scopes receiver for live reload support.
-    pub scopes: watch::Receiver<ScopeConfig>,
+    /// Dynamic config receiver for live reload support.
+    pub dynamic: watch::Receiver<DynamicConfig>,
 }
 
 /// Authentication middleware function for the REST server.
@@ -29,7 +29,7 @@ pub async fn rest_auth_middleware(
     next: Next,
 ) -> Result<Response, StatusCode> {
     // Get current scopes from the watcher (supports live reload)
-    let scopes = auth_state.scopes.borrow().clone();
+    let scopes = auth_state.dynamic.borrow().scopes.clone();
 
     // Insert resolved scopes into request extensions
     req.extensions_mut().insert(ResolvedScopes(scopes));
@@ -39,7 +39,7 @@ pub async fn rest_auth_middleware(
 }
 
 impl RestAuthState {
-    pub fn new(config: ServerConfig, scopes: watch::Receiver<ScopeConfig>) -> Self {
-        Self { config, scopes }
+    pub fn new(config: ServerConfig, dynamic: watch::Receiver<DynamicConfig>) -> Self {
+        Self { config, dynamic }
     }
 }

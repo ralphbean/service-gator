@@ -23,8 +23,8 @@ use tower_http::cors::CorsLayer;
 use tracing::{error, info};
 
 use crate::auth::ServerConfig;
+use crate::config_watcher::DynamicConfig;
 use crate::mcp::ResolvedScopes;
-use crate::scope::ScopeConfig;
 use crate::servers::rest_auth::{rest_auth_middleware, RestAuthState};
 use crate::services::{ApiService, ServiceContext};
 
@@ -84,8 +84,8 @@ pub struct RestApiState {
     pub service: ApiService,
     /// Which forge this server serves.
     pub forge: ForgeKind,
-    /// Dynamic scopes receiver for live reload support.
-    pub scopes: watch::Receiver<ScopeConfig>,
+    /// Dynamic config receiver for live reload support.
+    pub dynamic: watch::Receiver<DynamicConfig>,
 }
 
 /// Start a REST API server for a single forge.
@@ -94,7 +94,7 @@ pub async fn start_forge_server(
     forge: ForgeKind,
     service: ApiService,
     config: ServerConfig,
-    scopes: watch::Receiver<ScopeConfig>,
+    dynamic: watch::Receiver<DynamicConfig>,
 ) -> Result<()> {
     let socket_addr: SocketAddr = addr
         .parse()
@@ -104,10 +104,10 @@ pub async fn start_forge_server(
         config: config.clone(),
         service,
         forge,
-        scopes: scopes.clone(),
+        dynamic: dynamic.clone(),
     };
 
-    let auth_state = RestAuthState::new(config.clone(), scopes);
+    let auth_state = RestAuthState::new(config.clone(), dynamic);
 
     // Build forge-specific routes
     let api_routes = build_forge_routes(forge)
@@ -339,16 +339,17 @@ async fn health() -> &'static str {
 
 /// Status endpoint -- shows only this forge's info.
 async fn status(State(state): State<RestApiState>) -> Json<Value> {
-    let current_scopes = state.scopes.borrow();
+    let current_scopes = state.dynamic.borrow();
 
+    let scopes = &current_scopes.scopes;
     let forge_status = match state.forge {
         ForgeKind::GitHub => serde_json::json!({
             "status": "running",
             "forge": "github",
             "endpoint": "/api/v3/*",
             "scopes": {
-                "read": current_scopes.gh.read,
-                "repos_count": current_scopes.gh.repos.len()
+                "read": scopes.gh.read,
+                "repos_count": scopes.gh.repos.len()
             }
         }),
         ForgeKind::GitLab => serde_json::json!({
@@ -356,8 +357,8 @@ async fn status(State(state): State<RestApiState>) -> Json<Value> {
             "forge": "gitlab",
             "endpoint": "/api/v4/*",
             "scopes": {
-                "projects_count": current_scopes.gitlab.projects.len(),
-                "host": current_scopes.gitlab.host
+                "projects_count": scopes.gitlab.projects.len(),
+                "host": scopes.gitlab.host
             }
         }),
         ForgeKind::Forgejo => serde_json::json!({
@@ -365,7 +366,7 @@ async fn status(State(state): State<RestApiState>) -> Json<Value> {
             "forge": "forgejo",
             "endpoint": "/api/v1/*",
             "scopes": {
-                "hosts_count": current_scopes.forgejo.len()
+                "hosts_count": scopes.forgejo.len()
             }
         }),
         ForgeKind::Jira => serde_json::json!({
@@ -373,8 +374,8 @@ async fn status(State(state): State<RestApiState>) -> Json<Value> {
             "forge": "jira",
             "endpoint": "/rest/api/2/*",
             "scopes": {
-                "projects_count": current_scopes.jira.projects.len(),
-                "host": current_scopes.jira.host
+                "projects_count": scopes.jira.projects.len(),
+                "host": scopes.jira.host
             }
         }),
     };
